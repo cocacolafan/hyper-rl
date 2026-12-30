@@ -25,7 +25,7 @@ from urllib.parse import urlparse
 
 @dataclass(frozen=True)
 class TeacherConfig:
-    """One frozen, externally managed vLLM teacher."""
+    """One frozen teacher loaded locally or served over HTTP."""
 
     model_path: str
     endpoint: str
@@ -92,7 +92,7 @@ def _parse_loss(loss: Any) -> tuple[Mapping[str, Any], bool, float, float, Optio
     return loss, use_task, clip, dual, clamp
 
 
-def _parse_teachers(raw_teachers: Any) -> tuple[tuple[str, TeacherConfig], ...]:
+def _parse_teachers(raw_teachers: Any, *, local: bool) -> tuple[tuple[str, TeacherConfig], ...]:
     """Validate frozen teacher endpoints and model configuration."""
     if not isinstance(raw_teachers, Mapping) or not raw_teachers:
         raise ValueError("Enabled distillation requires at least one teacher")
@@ -106,7 +106,9 @@ def _parse_teachers(raw_teachers: Any) -> tuple[tuple[str, TeacherConfig], ...]:
         path = str(teacher.get("model_path", ""))
         endpoint = str(teacher.get("endpoint", "")).rstrip("/")
         parsed = urlparse(endpoint)
-        if not path or parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username:
+        if not path:
+            raise ValueError(f"Teacher {key} requires model_path")
+        if (not local or endpoint) and (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username):
             raise ValueError(f"Teacher {key} requires model_path and an HTTP(S) endpoint without credentials")
         length = teacher.get("max_model_len", 0)
         if isinstance(length, bool) or not isinstance(length, int) or length < 2:
@@ -126,7 +128,9 @@ def _parse_teachers(raw_teachers: Any) -> tuple[tuple[str, TeacherConfig], ...]:
     return tuple(teachers)
 
 
-def parse_distillation_config(value: Optional[Mapping[str, Any]]) -> DistillationConfig:
+def parse_distillation_config(
+    value: Optional[Mapping[str, Any]], *, local_teachers: bool = False,
+) -> DistillationConfig:
     """Validate configuration without contacting a teacher or loading a model."""
     if value is None:
         return DistillationConfig()
@@ -156,7 +160,7 @@ def parse_distillation_config(value: Optional[Mapping[str, Any]]) -> Distillatio
     }
     if gate_limits["max_ratio_outside_fraction"] > 1:
         raise ValueError("max_ratio_outside_fraction must be in [0, 1]")
-    teachers = _parse_teachers(raw_teachers)
+    teachers = _parse_teachers(raw_teachers, local=local_teachers)
     return DistillationConfig(
         enabled=True,
         use_task_rewards=use_task,

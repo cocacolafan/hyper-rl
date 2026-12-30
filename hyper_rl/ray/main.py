@@ -14,6 +14,7 @@
 # ============================================================================
 """Run the Ray resource driver with python -m hyper_rl.ray.main CONFIG [--section.field=value]."""
 
+from contextlib import ExitStack
 import logging
 import os
 
@@ -24,7 +25,7 @@ from hyper_rl.config.schema import required_mapping
 from hyper_rl.ray.config import resolve_resources
 from hyper_rl.ray.placement_group import create_placement
 from hyper_rl.ray.rollout.manager import RolloutManager
-from hyper_rl.ray.actor_manager import ActorManager
+from hyper_rl.ray.actor.manager import ActorManager
 
 
 def main() -> None:
@@ -39,20 +40,22 @@ def main() -> None:
     ray.init()
     try:
         logging.info("Reserving %d bundles for %s", resources.num_bundles, resources)
-        with create_placement(resources) as placement:
-            actor_manager = ActorManager(placement.actor)
-
+        with create_placement(resources) as placement, ExitStack() as cleanup:
             rollout_manager = RolloutManager.remote(config, placement.rollout)
-            try:
-                rollout_url = ray.get(rollout_manager.start.remote(), timeout=900)
-                try:
-                    if rollout_url:
-                        logging.info("Rollout endpoint: %s", rollout_url)
-                    actor_manager.start()
-                finally:
-                    ray.get(rollout_manager.shutdown.remote(), timeout=30)
-            finally:
-                ray.kill(rollout_manager)
+            serving = cleanup.enter_context(ExitStack())
+            serving.callback(ray.kill, rollout_manager)
+            rollout_url = ray.get(rollout_manager.start.remote(), timeout=900)
+            serving.callback(lambda: ray.get(rollout_manager.shutdown.remote(), timeout=30))
+            logging.info("Rollout endpoint: %s", rollout_url)
+
+            # The startup check has no generation phase or SGLang sleep/resume yet.
+            if resources.colocate:
+                serving.close()
+
+            actor_manager = ActorManager.remote(config, placement.actor)
+            cleanup.callback(ray.kill, actor_manager)
+            ray.get(actor_manager.ready.remote(), timeout=2700)
+            cleanup.callback(lambda: ray.get(actor_manager.shutdown.remote(), timeout=45))
     finally:
         ray.shutdown()
 

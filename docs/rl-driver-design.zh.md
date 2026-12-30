@@ -1,10 +1,135 @@
 # 同步 RL 训推解耦设计
 
-**状态为分步实施。** [Ray 主入口](../hyper_rl/ray/main.py)已实现跨节点资源映射和进程启动，多机实测待完成，其余为设计提案。原 torchrun 入口和训练支持范围保持不变，当前行为见[运行时架构](architecture.zh.md)。
+**当前进度。** [Ray 主入口](../hyper_rl/ray/main.py)已接入资源分配、SGLang 服务启动、训练组初始化、集合通信检查及模型构建和卸载。尚未跑通真实 NPU 采样和训练。原 torchrun 入口保持不变，当前行为见[运行时架构](architecture.zh.md)。
 
 建议用一个独立的 CPU 主进程（Driver）运行全局训练循环。它每步只调一次采样组，拿到完整批次后再调一次训练组，最后协调权重发布。两个组在作业开始时启动并常驻。训练由 Ray 按 rank 启动进程，推理可以继续用 vLLM，各自决定内部进程数。
 
 最直接的验收标准是，**只启动采样组就能从模型生成一批轨迹，只启动训练组就能用保存的轨迹完成一次更新**。两者连起来时，只有 Driver 决定何时开始下一步。
+
+## Ray 改造大纲
+
+启动检查按顺序验证推理服务和训练模型加载。共卡时先关闭推理服务释放显存，尚未接入可恢复的休眠与唤醒。
+
+| 阶段 | 工作范围 | 验收方式 |
+| --- | --- | --- |
+| 1. 训练通信组（待设备验证） | 独立的 ActorManager 复用 [rank 映射](../hyper_rl/ray/placement_group.py)，由训练 rank 0 提供独立初始化地址，并发初始化全部 ActorWorker 的 HCCL 通信组 | 单机再多机，各 rank 对自身编号加一后做求和，结果均为 N(N+1)/2，N 为训练进程数。任一 rank 失败时整组退出 |
+| 2. 训练模型初始化 | 从 [训练构建逻辑](../hyper_rl/trainer/build.py) 提取训练侧初始化，复用 mesh、模型、优化器和学习率调度器。PPO 的 Critic 与 Actor 共卡，按配置加载参考模型 | 不启动推理服务即可加载训练状态并完成固定输入前向 |
+| 3. 固定批次更新 | Driver 提交一次批次，ActorManager 按训练并行布局分发，复用同步训练的概率计算、优势估计和更新逻辑 | 与 torchrun 路径回放相同批次，对照 loss、梯度、更新后权重和步数 |
+| 4. 训推联调 | 接入真实采样和评分，先分卡验证发布，再处理共卡显存切换 | 连跑两步，首步发生非零更新，全部副本确认发布后才允许下一步采样 |
+| 5. 恢复与评估 | 接入检查点、数据游标和策略版本恢复，补齐评估 | 中断恢复后核对下一批样本和版本，发布失败时禁止继续采样 |
+
+训练 rank、节点内物理卡号和进程内设备编号分别处理。单卡可见时进程使用逻辑设备 0。训练通信组只包含训练进程，与 SGLang 的初始化地址和通信组独立。
+
+## Ray Actor 与 HyperParallel 训练设计（提案）
+
+**设计决策。** Ray Driver 持有唯一的同步 RL 循环。ActorManager 是 独立的 CPU Ray Actor，管理一个长期存活的训练进程组。每个 ActorWorker 是一个 Ray Actor，负责一个训练 rank，进程内使用已安装的 HyperParallel 构建并行训练环境。HyperRL 的 Actor、Critic 和目标计算继续执行原有算法。推理服务由 RolloutManager 独立管理。
+
+参考 Slime 的 [train.py](https://github.com/THUDM/slime/blob/main/train.py) 与 [RayTrainGroup](https://github.com/THUDM/slime/blob/main/slime/ray/actor_group.py)。前者安排生成、训练和权重发布，后者把组操作分发给训练进程。这里沿用这两层分工。Slime 可以独立调度 Critic 组，HyperRL 第一版让 PPO Critic 和 Actor 同进程、同卡，保留原更新顺序。
+
+### 目录与进程边界
+
+[ActorManager](../hyper_rl/ray/actor/manager.py) 管理训练组，[ActorWorker](../hyper_rl/ray/actor/worker.py) 在进程内初始化 [DistributedRuntime](../hyper_rl/ray/actor/distributed.py)。
+
+```text
+hyper_rl/ray/
+├── main.py                  Driver，控制一步 RL 的阶段和版本
+├── placement_group.py       资源预留和角色映射
+├── rollout/                 独立的 SGLang 推理服务
+└── actor/
+    ├── manager.py           ActorManager，管理进程组和批次分发
+    ├── worker.py            ActorWorker，提供单个 rank 的远程方法
+    └── distributed.py       初始化训练通信组和共享 mesh
+```
+
+RolloutManager 需要持有 Router 子进程和多个独立副本。训练侧所有 rank 必须以相同顺序进入集合通信，由一个 Manager 直接调度整组即可。训练侧无需 Replica 层。Manager 不初始化设备，不持有模型，不参与 HCCL。
+
+### PPO 与 OPD 的多模型管理
+
+**按计算方式划分职责。** RolloutManager 负责生成和奖励，SGLang 负责自回归采样，保留采样时的 token、行为策略概率和版本。拿到完整上下文后，训练组用因果掩码一次前向计算各位置的预测，按响应掩码取值。多轮任务按每次调用的真实上下文对齐。需要另行生成评语的裁判仍需生成服务，不能当作标量打分模型。
+
+| 角色 | 何时需要 | 执行位置与保留状态 |
+| --- | --- | --- |
+| Actor / Student | PPO、OPD | 计算更新前概率，执行带梯度的策略更新。持有模型、优化器、调度器，只有 Actor 权重发布给 SGLang |
+| Critic | PPO | 独立模型和值头，先无梯度计算 values 和截断所需的 bootstrap，再用独立优化器更新。与 Actor 同 rank 共卡 |
+| Reference | 算法要求参考概率时 | 冻结策略，返回响应 token 的参考 log-prob。独立于每步更新的 Actor，不能用旧策略概率代替 |
+| Teacher | OPD | 按 teacher key 路由，计算实际采样 token 的 log-prob，恢复原样本顺序。校验 tokenizer、词表和位置对齐。冻结且无优化器 |
+| Reward Model | 配置神经网络打分时 | RolloutManager 调用独立评分模型，按评分协议处理输入模板、分词和奖励粒度。序列分数不能直接当作每个 token 的奖励 |
+| RLVR 函数 | 规则判分时 | RolloutManager 调度 CPU 评分函数按样本 ID 返回结果，每条轨迹只执行一次。无需模型、优化器或训练通信组 |
+
+**组内管理。** ActorManager 根据算法需求和配置生成统一的角色执行顺序。每个 ActorWorker 的训练 runtime 管理本 rank 的模型对象和分片。角色只在初始化时构建，后续按阶段切换驻留状态。第一版共用训练资源，兼容性不足的角色明确报错，不能静默换模型或复用错误的分片。
+
+- **PPO** 接收 Rollout 返回的规则奖励或 RM 分数，再按配置取得旧策略概率、参考概率、价值和 bootstrap，沿用现有优势与回报计算，依次更新 Actor、Critic。切换前保留与计算图分离的目标张量。
+- **纯 OPD** 按路由分组完成 Teacher 前向，保留采样概率，并按现有 [TargetPreparer](../hyper_rl/workers/targets.py) 重算更新前 Actor 概率，执行概率检查和 [OPD 损失](../hyper_rl/algorithm/distillation.py)。不默认加载 Critic、Reference 或 RM。组合目标取实际需求的并集。
+- 当前 [Teacher](../hyper_rl/distillation/teacher.py) 和 [RM](../hyper_rl/reward_model/client.py) 有服务调用路径。Ray 路径将 Teacher 前向放在训练侧，RM 由 Rollout 侧管理，分别对照原输出。保留已有入口，不让 Worker 隐式启动 vLLM。将目标计算中的角色调用接入驻留管理，避免外层预计算后内部重复前向。
+
+[ModelManager](../hyper_rl/ray/actor/model_manager.py) 按算法需求注册 [训练角色](../hyper_rl/ray/actor/models/roles.py)。PPO 启用正 KL 系数时加载 actor、reference 和 critic。纯 OPD 沿用基础算法配置，设置 `distillation.enabled=true` 和 `distillation.loss.use_task_rewards=false`，加载 actor 和按键排序的 `teacher:<key>`。Ray 本地 Teacher 使用 `distillation.teachers.<key>.model_path` 和 `max_model_len`，可指定 `tokenizer_path`，无需 HTTP endpoint。沿用学生的模型构建配置和并行布局，要求兼容且 tokenizer 一致。原服务入口仍要求 endpoint。
+
+#### 训练进程、通信组与模型的生命周期
+
+- **进程级。** 每张训练卡一个 ActorWorker。每个 rank 只初始化一次默认进程组，训练 runtime 持有 mesh 和并行组。相同拓扑的角色复用同一套组。若模型需要不同 TP 或 DP，先验证 HyperParallel 是否支持同进程多套布局，再由所有 rank 按固定顺序建组并缓存。第一版只接受兼容布局。
+- **角色级。** 每个 rank 按统一顺序逐个构建所需角色，完成分片和初始化后立即卸载暂不用的角色，再构建下一个。保留模型结构及其通信组引用。Actor 和 Critic 分别管理优化器与调度器，冻结角色只管理参数和缓冲区。每个 rank 只保存本地分片，复制参数按实际布局计入主机预算。
+- **计算阶段。** 进入下一角色前，完成当前前反向及异步通信，按需重新分片，确认无待用梯度和未完成的权重读取，再卸载。切换只操作模型状态，保持通信组常驻。显存允许时保留高频角色，避免每次前向都搬运。对比首轮通信后、模型卸载后和恢复后的设备内存，单独核算通信及运行时开销。
+- **整组休眠。** [Slime 的训练 Actor](https://github.com/THUDM/slime/blob/main/slime/backends/megatron_utils/actor.py) 在训练整体休眠和唤醒时另行销毁与重建通信组，和角色切换分开。首版只在退出时销毁训练组。若共卡仍然内存不足，先验证目标 HCCL 版本的重建能力、跨进程同步、mesh 和分片引用有效性。不得将通信句柄当作权重复制到 CPU。
+- **奖励边界。** RolloutManager 按配置选择规则函数、RM 或跳过评分。奖励在生成后按样本 ID 合并，随批次一次交付。共用推理卡时先排空生成并释放所需显存，再唤醒 RM。评分失败不向训练提交半成品。归属 Rollout 不要求 RM 与 SGLang 共进程。
+
+#### 保留模型结构与切换权重
+
+Slime 的 [Megatron Actor](https://github.com/THUDM/slime/blob/main/slime/backends/megatron_utils/actor.py) 在同一个模型对象上切换 actor、ref 和本地 teacher 标签。[TensorBackuper](https://github.com/THUDM/slime/blob/main/slime/utils/tensor_backper.py) 把参数和缓冲区复制到锁页 CPU 内存，再原位恢复。该实现不能直接推导出不同结构的模型可以互换权重。
+
+1. **先实现独立模型驻留。** 每个角色保留自己的结构。以 [TrainingResidency](../hyper_rl/workers/engine/residency.py) 和 [offload](../hyper_rl/workers/engine/offload.py) 为起点，验证 HyperParallel 分片卸载和恢复。区分训推共卡时整组休眠与训练组内部按角色切换。仅备份 CPU 副本不会释放原 NPU 存储。分别测量参数、梯度、优化器和主机内存峰值。
+2. **再优化同构角色。** 仅当模型配置、参数及缓冲区名称、形状、精度、共享关系和本地分片布局一致时，才考虑让 Actor、Reference 和同构 Teacher 共享一个模型对象。Critic 和不同架构的 Teacher 保留独立结构。兼容性检查失败时回退独立模型，显存不足时明确报告。
+3. **保证训练状态安全。** 仅在无未完成反向、集合通信和发布读取时切换。更新后的 Actor 快照按版本刷新，冻结角色的快照独立保存。原位恢复须保持参数对象、优化器引用和分片元数据有效。恢复 Actor 和训练模式后才可更新、发布或保存。切换失败时停止整组，禁止发布当前活动角色的权重。
+4. **保持各 rank 顺序一致。** 同一通信组按一致的角色顺序执行，按批次聚合相同 Teacher 的请求，避免逐样本搬运权重。局部没有样本的 rank 仍按并行协议参与必要通信。目标只保留选中 token 的概率、价值或奖励，避免跨阶段保留整批词表 logits。
+
+#### 全异步下的资源分配与验收
+
+分卡时允许 Rollout 生成后续批次，同时训练组处理已生成批次。冻结角色可以提前评分，Actor 和 Critic 的计算必须绑定相应训练状态。保留真实行为策略版本，限制队列长度与版本滞后，不能将新 Actor 重算值写回行为策略概率。单个共享模型对象上不得并发执行权重切换、更新和发布。共卡时仍需按显存预算协调阶段。
+
+先用固定批次比较常驻与切换两种模式的 log-prob、价值、奖励、loss、更新后权重和优化器状态。注入切换失败检查发布保护。再测生成吞吐、训练侧各角色耗时、搬运耗时、排队时间、版本滞后和端到端有效 token 吞吐，据此调整两组卡数。训练组成为瓶颈时优先减少搬运或让高频角色常驻。
+
+### 从现有训练路径提取什么
+
+[原构建器](../hyper_rl/trainer/build.py) 在每个 rank 执行配置解析、分布式初始化、数据与模型构建、推理服务和训练辅助组件组装。[同步循环](../hyper_rl/trainer/sync.py) 随后在每个 rank 驱动完整 RL 步骤。Ray 路径按以下边界拆分，保留 torchrun 入口供回归对照。
+
+| 原路径 | Ray 路径的归属与复用方式 |
+| --- | --- |
+| `_TrainerBuilder._setup_runtime` | Worker 内复用 HyperParallel 的 `initialize_distributed`、`create_distributed_setup_from_config` 和配置归一化。保留 FSDP 策略、设备选择、DP 组及种子逻辑，隔离 vLLM 专用设置 |
+| `_build_tokenizer_and_data` | Driver 决定样本顺序与游标。训练端只加载训练所需的 tokenizer 和元数据，避免每个 rank 自行推进数据集 |
+| `_build_models_and_optimizers` | 提取训练专用构建函数，供两条入口复用。沿用 [角色模型](../hyper_rl/workers/engine/model.py) 与 [优化器](../hyper_rl/workers/engine/optimizer.py) 工厂，按配置构造 Actor、Reference、Critic 及各自需要的优化器和调度器 |
+| `_build_rollout_runtime`、`_generate_training_rollout` | 由 Driver 调用 RolloutManager。训练进程不创建推理客户端，不把训练 mesh 传给 SGLang |
+| `_train_step` 中的训练计算 | Worker 保留 DP 对齐、[目标准备](../hyper_rl/workers/targets.py)、[Actor 更新](../hyper_rl/workers/actor.py) 和可选的 [Critic 更新](../hyper_rl/workers/critic.py)。保持原本的概率来源、掩码、优势计算、梯度同步和优化器步进语义 |
+| `publication.publish`、`_complete_step` | Driver 协调发布、指标、评估和检查点。训练进程执行分布式权重导出和状态保存，推理端确认加载版本 |
+
+避免在 Worker 里调用 `build_trainer()` 或 `SyncTrainer.train()`，两者会重新带入采样和外层循环。提取共享函数时显式传入训练依赖，避免构造残缺的旧 Builder 或复制整套训练代码。
+
+### 第一阶段接口与启动顺序
+
+1. Driver 调用 `ActorManager.remote(config, placement.actor)`，通过 `ready.remote()` 等待通信检查和所有角色构建、卸载完成。训练独立验证时直接调用该对象，无需先启动 SGLang。当前 [main.py](../hyper_rl/ray/main.py) 仍先启动推理，尚需拆出独立验证路径。
+2. ActorManager 在构造时按角色内 rank 绑定 bundle，核验节点和物理卡。训练进程数取自训练切片长度，不能用整个 PG 的大小。
+3. 训练 rank 0 在自身节点选择可达的 `MASTER_ADDR` 和空闲的 `MASTER_PORT`。Manager 将同一地址和每个进程的 `RANK`、`WORLD_SIZE` 下发给全组。Ray 限制每个进程只看见一张卡时，设备索引用 `LOCAL_RANK=0`，另存节点内进程序号用于拓扑和日志。接入前核对所装 HyperParallel 对本地 rank 的使用。
+4. Manager 一次提交所有 `worker.init_distributed.remote(...)`，再统一等待。Worker 先配置环境，再加载训练后端并初始化一次通信组，随后构建 mesh。返回全组求和结果。禁止逐个等待单个 rank 完成初始化。
+5. 用全组求和验证通信，检查各 rank 返回值、设备和 mesh。此阶段不加载模型。正常关闭时各 rank 释放通信组，超时或部分初始化失败时 Manager 终止整组，由 Driver 最后释放 PG。
+6. ActorManager 在构造时确认全组通信成功，再并发调用各 ActorWorker。每个 rank 的 ModelManager 按角色顺序构建模型和优化器并逐个卸载。全部 rank 返回一致的角色列表后才就绪。共卡部署须先落实显存交接，不能靠 Ray 的 0.5 NPU 配额保证两个模型同时驻留。
+
+### 训练接入后的同步主循环
+
+以下为目标调用关系，方法名用于描述接口。第一轮先回放已评分的固定批次，单独验收训练，再接入真实生成与发布。
+
+```python
+version = restore_or_initialize()
+publish_and_wait(version)
+for plan in plans:
+    batch = rollout.generate(plan, version)
+    rollout.quiesce()
+    result = actor_manager.train_step(batch, version)
+    publish_and_wait(result.version)
+    commit_step(plan, result)
+    version = result.version
+```
+
+- Driver 传递批次引用和版本。Manager 按 Worker 回报的训练 DP 坐标分片，同一逻辑 DP 分片的 TP/CP rank 使用相同样本，组内按原训练布局处理。大张量留在数据生产端和训练进程之间，Driver 只收摘要。
+- Worker 持有本地训练状态。一次组调用内先准备旧策略概率、参考概率和可选的价值目标，再更新 Actor 和可选的 Critic。Manager 等待所有 rank 成功，按原指标归约规则汇总。部分 rank 已更新时禁止直接重试该步。
+- 发布前暂停采样。共卡时按阶段卸载和恢复训练、推理状态。全部推理副本确认目标版本后才提交游标并开放下一轮采样。发布失败时禁止混用版本，按下文恢复协议处理。
 
 ## 现在哪里耦合
 
@@ -31,18 +156,18 @@
     RolloutGroup                          TrainGroup
     采样控制进程                           Ray 启动 N 个 rank
     RolloutManager + 环境                 TargetPreparer + Actor
-    vLLM 服务及其 workers                 可选 Reference / Critic
+    SGLang 服务及其 workers               Critic / Reference / Teacher
                ^                             |
                +------ full_gather ----------+
                        IPC 或 HCCL
 ```
 
 - **Driver** 只解析和校验一次配置，生成各组的设备、端点和模型配置。它不初始化训练进程组、不占 NPU、不接收模型对象。训练 rank 0 只负责组内协调。外层入口若已被 torchrun 多次启动，应拒绝进入新模式，避免重复启动服务。
-- **RolloutGroup** 独立加载 tokenizer 和生成所需的模型元数据，核对 EOS、PAD 和模型身份。它持有 vLLM 服务、请求队列、环境和采样时实际可见的版本。推理 TP、DP、PCP 和并发限制由推理配置决定。一个逻辑请求只有一个环境执行者。
-- **TrainGroup** 独占训练 mesh、模型、优化器、随机状态和训练驻留管理。组入口向所有 rank 下发同一序号的命令，再等待全组完成。涉及集合通信的调用必须先发给所有参与者，逐个发送并等待会死锁。Reference、Critic 先按现有配置留在组内。
+- **RolloutGroup** 独立加载 tokenizer 和生成所需的模型元数据，核对 EOS、PAD 和模型身份。它管理规则评分或 RM，持有 SGLang 服务、请求队列、环境和采样时实际可见的版本。推理 TP、DP、PCP 和并发限制由推理配置决定。一个逻辑请求只有一个环境执行者。
+- **TrainGroup** 独占训练 mesh、模型、优化器、随机状态和训练驻留管理。组入口向所有 rank 下发同一序号的命令，再等待全组完成。涉及集合通信的调用必须先发给所有参与者，逐个发送并等待会死锁。按需构建 Critic、Reference 和 Teacher。
 - **权重发布** 是两组之间唯一需要直接协调的模型数据通路。训练端保留必要的传输客户端和发送者映射，不能借此启动推理服务或提交生成请求。物理设备、接收者和通信参数在启动时核对，独立进程仍需遵守共卡显存和传输限制。
 
-首轮训练验证采用单机、同步 GRPO、内置单轮任务、规则奖励、分卡 vLLM。先验证进程边界和一次真实的权重变化，再接共卡。其他组合继续走现有入口，新入口对未覆盖组合明确报错。两种异步循环保持独立。
+首轮训练验证采用单机分卡 SGLang，分别回放规则奖励 PPO 和单 Teacher OPD。先验证进程边界和一次真实的权重变化，再接共卡。其他组合继续走现有入口，新入口对未覆盖组合明确报错。两种异步循环保持独立。
 
 ## 一步怎样执行
 
@@ -63,7 +188,7 @@ while state.step < max_steps:
 
 | 拟议调用 | 成功返回的含义 |
 | --- | --- |
-| `generate` | 返回原始 prompt 记录、轨迹和任务奖励，所有预期组完整，附实际采样版本 |
+| `generate` | 返回原始 prompt 记录、轨迹、采样概率和按需计算的奖励，所有预期组完整，附实际采样版本 |
 | `quiesce` | 停止接单并排空在途请求，共卡时还须确认推理已按配置休眠 |
 | `update` | 所有训练 rank 完成目标计算和本步更新，返回聚合指标与候选版本 `v+1` |
 | `publish` | 预期接收者全部完成加载，缓存处理完毕，推理已能以 `v+1` 服务 |
@@ -127,19 +252,19 @@ python -m hyper_rl.ray.main hyper_rl/ray/qwen3_4b_gsm8k_ppo.yaml --ray.colocate=
 
 [分配器](../hyper_rl/ray/placement_group.py)用 `PACK` 创建一个 placement group，优先集中部署，允许跨节点分配，每张卡预留一个含 1 CPU 和 1 NPU 的 bundle。Driver 在每个 bundle 上启动临时 `InfoActor`，收集节点 IP 和实际 NPU 编号后释放探测进程。按节点 IP 数值和节点内设备号升序排列后，两个 Manager 分别拿到 PG 句柄及各自的 `rank_to_node_ip`、`rank_to_bundle_id` 和 `rank_to_npu_id` 映射。分卡时前一段给 Actor，后一段给 Rollout。共卡时两者使用相同的索引。
 
-[RolloutManager](../hyper_rl/ray/rollout/manager.py) 和 [ActorManager](../hyper_rl/ray/actor_manager.py) 分别启动各自的常驻进程，按切片顺序从 rank 0 编号。Critic 预留在 Actor 进程内，无需额外 bundle。默认两卡共卡时，两组各启动两个进程，每个进程申请 0.5 CPU 和 0.5 NPU。该比例只用于调度，不能隔离显存。当前入口在推理服务注册和训练设备核验后退出，Driver 负责释放 PG 和进程。训练模型与训练通信组尚未初始化。
+[ActorManager](../hyper_rl/ray/actor/manager.py) 在独立进程内按训练 rank 启动每卡一个 ActorWorker，核对设备、建立训练 mesh 并验证全组求和后，按顺序创建和卸载训练角色。当前入口随后退出并清理资源。Critic 与 Actor 共进程、共卡。共卡时每个训练进程和每个节点级 Engine 各申请 0.5 CPU 和 0.5 NPU，这一比例只用于调度，不能隔离显存。
 
 1. **拆分组装。** 在 [build.py](../hyper_rl/trainer/build.py) 分离配置解析、训练组和采样组的构造。移除采样侧对训练模型 EOS 和训练 mesh 的依赖。用独立进程验证无训练环境变量时可以采样，无 vLLM 服务时可以回放固定批次训练。
 2. **再拆循环。** 在 [trainer](../hyper_rl/trainer/) 增加 Driver 和组命令入口，CLI 显式选择新路径。在 Ray worker 中复用原同步循环的阶段实现。用 CPU 替身验证请求计数、乱序恢复、版本拒绝、超时退出、重复更新拦截、断点前后下一批索引一致。
 3. **打通分卡发布。** 拆分 [weight_sync](../hyper_rl/weight_sync/) 的服务控制和权重传输。NPU 上至少跑两步，确保第一步有非零更新，第二步用新版本采样。固定输入对照旧路径的目标、loss、梯度和更新后权重，核对各推理分片及新版本首个请求。注入接收端失败验证无混合版本采样。
-4. **扩展覆盖面。** 依次验证共卡、评估与恢复、RM、Teacher、PPO 和多轮 Agent。RM 必须在推理休眠后唤醒，在训练和发布前休眠。外部程序每次调用保留真实上下文，按 episode 做 GRPO。覆盖现有配方后再替换旧同步入口。
+4. **扩展覆盖面。** 依次验证共卡、评估与恢复、RM、Teacher、PPO 和多轮 Agent。共卡时 RM 在推理休眠后执行，评分完成后按显存预算卸载。外部程序每次调用保留真实上下文，按 episode 做 GRPO。覆盖现有配方后再替换旧同步入口。
 5. **验收完整流程。** 以相同的批次回放、版本和故障测试验收 Ray 路径。异步模式另行处理样本滞后、组消费和恢复，不能直接复用同步版本假设。
 
 CPU 测试只验证调度和数据合同。设备短流程、分布式数值对照、学习效果和性能分别验收。
 
 ## Ray Rollout 与 SGLang 的进程设计
 
-**实现边界。** [现有 Manager](../hyper_rl/ray/rollout/manager.py) 作为独立 CPU Ray Actor 管理 Router 和 [SGLangEngine](../hyper_rl/ray/rollout/engine.py)。已接入按副本启动和注册，实际 NPU 推理尚未验证。现有 vLLM 配方与发布实现不能直接作为 SGLang 的支持证据。
+**实现边界。** [RolloutManager](../hyper_rl/ray/rollout/manager.py) 已实现启动、就绪检查和关闭。单副本直连，多副本等待所有主节点在 Router 注册并通过健康检查。下图和接口表描述目标设计，采样、显存切换和权重发布仍待接入。
 
 Ray 配方选择 `rollout.engine=sglang` 且有多个副本时，Manager 通过当前 Python 环境启动 [Router](../hyper_rl/ray/rollout/router.py)，监听 Manager 的 Ray 节点 IP。请在受信任的集群网络中使用。`rollout.router.port=0` 自动选端口，默认策略为 `cache_aware`。启动后最多等待 30 秒确认 `/workers` 返回注册表，空列表仅说明 Router 可访问。每个 Engine 在分配的设备集合中从本地设备 0 开始启动 SGLang，关闭 SGLang 内部 Ray 调度。Manager 等待所有副本通过 `/ready`，向 Router 注册并核对健康列表。Driver 验证完进程后关闭服务，尚无采样循环。
 
@@ -149,11 +274,11 @@ Ray 配方选择 `rollout.engine=sglang` 且有多个副本时，Manager 通过�
 
 ### HyperRL 第一版
 
-当前路径使用一个常驻 CPU Ray Actor 作为 RolloutManager。Driver 传入已解析的配置和 rollout 的 RolePlacement。Manager 使用 PG 外一个 CPU，零 NPU。若集群 CPU 恰好全部被 PG 占用，启动前需额外规划控制进程资源。Manager 已持有 Router 子进程，同时持有 Engine 句柄，随作业退出。先不创建跨作业存活的 ServingCluster。
+当前路径使用一个常驻 CPU Ray Actor 作为 RolloutManager。Driver 传入已解析的配置和 rollout 的 RolePlacement。两个 Manager 各占 PG 外一个 CPU，合计两个 CPU，零 NPU。若集群 CPU 恰好全部被 PG 占用，启动前需额外规划控制进程资源。Manager 已持有 Router 子进程，通过逻辑副本持有 Engine 句柄，随作业退出。先不创建跨作业存活的 ServingCluster。
 
 ```text
 Driver  ── generate(plan, version) ──> RolloutManager (CPU)
-  │                                     │  轨迹执行器 + 评分
+  │                                     │  轨迹执行器 + 可选评分
   │                                     ├── HTTP → Router → SGLang 服务副本
   │                                     └── Ray  → Engine 控制进程 → 管理服务
   └── update(batch_refs) ──> ActorManager ── 权重传输 → 各副本接收端
@@ -167,7 +292,7 @@ Driver  ── generate(plan, version) ──> RolloutManager (CPU)
 | Engine 控制进程 | 管理本地服务进程、设备可见性、端口、就绪探测、显存切换、权重接收确认和退出 |
 | 采样客户端与轨迹执行器 | 复用现有任务和环境，按请求 ID 关联实际 token、mask、采样概率、版本和奖励，返回分片引用及摘要 |
 
-**先按副本规划，再创建进程。** 第一版每个副本限制在同一节点，允许多个节点各自运行副本。以两台各四卡、TP=2、无其他并行轴为例，每台两副本，Router 看见四个服务端点。每个副本独占对应的两个设备位置，共卡时另与训练共享。按节点分组后切分，单节点剩余卡不够组成副本时明确报错。仅按 IP 和卡号排序不能保证设备互联拓扑合适。
+**先按副本规划，再创建进程。** [SGLangReplica](../hyper_rl/ray/rollout/replica.py) 接收按副本卡数切出的连续 rank，再按节点 IP 分组。每个副本在每个参与节点启动一个 [SGLangEngine](../hyper_rl/ray/rollout/engine.py)。例如两台各八卡组成一个 TP16 副本，两个 Engine 共享主节点的 `dist_init_addr`，各自使用不同的 `node_rank`，只有主节点提供 HTTP 入口。跨机副本要求各节点卡数相等且 `dp_size=1`。
 
 配置满足 `rollout.num_replicas × rollout.npus_per_replica = ray.rollout_num_npus`。每个副本运行一个 HTTP Server，普通并行模式下 `sglang.tp_size × sglang.dp_size = rollout.npus_per_replica`。单副本直接返回服务地址，多副本返回 Router 地址。
 
@@ -177,7 +302,7 @@ Driver  ── generate(plan, version) ──> RolloutManager (CPU)
 | 4 | 2 | 2 | 2 | 1 | Router |
 | 4 | 4 | 1 | 1 | 1 | Router |
 
-Manager 只保存副本句柄。PG 预留全部卡，每个 Engine 仅绑定副本的首个 bundle，启动时核对节点和首卡。仅对 Engine 禁用 Ray 自动设置可见设备，Server 子进程在加载 SGLang 前显式设置副本的完整卡表。其他 bundle 的推理份额在 PG 内仍可调度，Driver 不得再将这些份额分给其他任务。PACK 不能保证每节点卡数整除副本宽度，切片跨节点时启动失败。
+PG 预留全部卡，每个 Engine 仅绑定本副本在本节点的首个 bundle。Server 子进程在加载 SGLang 前设置本地可见卡表，使同机副本使用不同的卡。其余 bundle 的推理份额仍可调度，Driver 必须避免重复分配。PACK 不保证均匀分布，跨机副本分卡不均时会在启动前报错。
 
 **一次同步更新。** Manager 等待所有预期副本就绪、注册和版本一致，再接受采样。请求可以乱序完成，返回前按计划恢复并检查组完整性。Driver 只取摘要和分片引用。训练组直接消费对应分片。共卡时必须排空请求并确认推理释放显存后才开始训练。发布通过独立管理通路逐副本确认，普通 Router 负载均衡无法保证覆盖所有副本。缓存失效、版本核验和恢复完成后才放行下一步。超时、缺少副本或版本不一致时拒绝提交。退出时停止接单、关闭自管服务和 Router，最后释放 PG。
 

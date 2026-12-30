@@ -14,6 +14,7 @@
 # ============================================================================
 """CPU contracts for Ray rank allocation."""
 
+import os
 import sys
 import unittest
 from unittest.mock import ANY, Mock, call, patch
@@ -24,8 +25,10 @@ ray_stub = Mock()
 ray_stub.remote.return_value.side_effect = lambda cls: cls
 
 with patch.dict(sys.modules, {"ray": ray_stub, "ray.util.scheduling_strategies": Mock()}):
-    from hyper_rl.ray import placement_group, worker
-    from hyper_rl.ray.actor_manager import ActorManager, ActorWorker
+    from hyper_rl.ray import placement_group
+    from hyper_rl.ray.actor import manager as actor_manager
+    from hyper_rl.ray.actor.manager import ActorManager
+    from hyper_rl.ray.actor.worker import ActorWorker
     from hyper_rl.ray.config import RayResources
     from hyper_rl.ray.placement_group import assign_roles, create_placement
     from hyper_rl.ray.rollout import manager, replica
@@ -37,6 +40,7 @@ class TestPlacement(unittest.TestCase):
 
     def setUp(self) -> None:
         self.config = {
+            "train": {"accelerator": {"dp_shard": 2}},
             "model": {"weights_path": "/model"},
             "rollout": {"engine": "sglang", "num_replicas": 1, "npus_per_replica": 1,
                         "sglang": {"tp_size": 1, "dp_size": 1}},
@@ -53,11 +57,13 @@ class TestPlacement(unittest.TestCase):
         strategy = patch.object(placement_group, "PlacementGroupSchedulingStrategy", self.strategy)
         strategy.start()
         self.addCleanup(strategy.stop)
-        self.actor = self.ray.remote.return_value.return_value
+        actor = patch.object(actor_manager, "ActorWorker")
+        self.actor = actor.start()
+        self.addCleanup(actor.stop)
         probe = patch.object(placement_group, "InfoActor")
         self.info_actor = probe.start()
         self.addCleanup(probe.stop)
-        for module in (placement_group, worker, manager, replica):
+        for module in (actor_manager, placement_group, manager, replica):
             patcher = patch.object(module, "ray", self.ray)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -65,7 +71,7 @@ class TestPlacement(unittest.TestCase):
     def test_shared_bundles_have_independent_workers(self) -> None:
         self.config["rollout"]["num_replicas"] = 2
         self.ray.get.side_effect = [None, [(NODE, 10), (NODE, 2)], ["a", "b"], [True, True],
-                                    [(NODE, 2, 13), (NODE, 10, 14)], [None, None]]
+                                    [(NODE, 2, 13), (NODE, 10, 14)], (NODE, 12345), [3, 3], [("actor",)] * 2, [None, None]]
         self.engine.options.return_value.remote.side_effect = [Mock(), Mock()]
         with create_placement(RayResources(2, 2, True)) as placement:
             self.assertEqual(placement.actor.rank_to_bundle_id, (1, 0))
@@ -75,17 +81,15 @@ class TestPlacement(unittest.TestCase):
             self.assertIs(placement.actor, placement.rollout)
             self.ray.remote.assert_not_called()
             rollout = RolloutManager(self.config, placement.rollout)
-            actor = ActorManager(placement.actor)
             rollout.start()
-            actor.start()
+            actor = ActorManager(self.config, placement.actor)
             self.assertTrue(set(actor.workers).isdisjoint(r.engines[0] for r in rollout.replicas))
-            self.ray.remote.return_value.assert_called_once_with(ActorWorker)
+            self.assertEqual(self.actor.options.call_args.kwargs["resources"], {"NPU": 0.5})
             self.assertEqual(self.engine.options.return_value.remote.call_args_list, [call(0, ANY), call(1, ANY)])
             self.assertEqual(self.strategy.call_args_list, [
                 call(placement_group=self.group, placement_group_bundle_index=i) for i in (0, 1, 1, 0, 1, 0)
             ])
-            with self.assertRaisesRegex(RuntimeError, "already started"):
-                actor.start()
+            self.assertTrue(actor.ready())
             handles = [r.engines[0] for r in rollout.get_replicas()]
             with self.assertRaisesRegex(RuntimeError, "already started"):
                 rollout.start()
@@ -98,6 +102,64 @@ class TestPlacement(unittest.TestCase):
                 rollout.start()
             self.ray.util.remove_placement_group.assert_not_called()
         self.ray.util.remove_placement_group.assert_called_once_with(self.group)
+
+    def test_training_ranks_share_one_rendezvous(self) -> None:
+        other = "10.0.0.3"
+        placement = placement_group.RolePlacement(self.group, (1, 0), (NODE, other), (2, 2), 1)
+        workers = [Mock(), Mock()]
+        self.actor.options.return_value.remote.side_effect = workers
+        self.ray.get.side_effect = [[(NODE, 2, 10), (other, 2, 11)], (NODE, 12345), [3, 3], [("actor",)] * 2, [None, None]]
+        group = ActorManager(self.config, placement)
+        self.assertTrue(group.ready())
+        workers[1].master_address.remote.assert_not_called()
+        for worker in workers:
+            worker.init_distributed.remote.assert_called_once_with(self.config, NODE, 12345)
+            worker.init_models.remote.assert_called_once_with()
+        self.ray.get.assert_has_calls([
+            call([w.init_distributed.remote.return_value for w in workers], timeout=600),
+            call([w.init_models.remote.return_value for w in workers], timeout=1800),
+        ])
+        group.shutdown()
+        group.shutdown()
+        for worker in workers:
+            worker.shutdown.remote.assert_called_once_with()
+            self.ray.kill.assert_any_call(worker)
+
+    def test_failed_collective_kills_training_group(self) -> None:
+        placement = placement_group.RolePlacement(self.group, (0, 1), (NODE, NODE), (0, 1), 1)
+        workers = [Mock(), Mock()]
+        self.actor.options.return_value.remote.side_effect = workers
+        self.ray.get.side_effect = [[(NODE, 0, 10), (NODE, 1, 11)], (NODE, 12345), TimeoutError]
+        with self.assertRaises(TimeoutError):
+            ActorManager(self.config, placement)
+        for worker in workers:
+            self.ray.kill.assert_any_call(worker)
+            worker.init_models.remote.assert_not_called()
+
+    def test_inconsistent_models_abort_startup(self) -> None:
+        placement = placement_group.RolePlacement(self.group, (0, 1), (NODE, NODE), (0, 1), 1)
+        workers = [Mock(), Mock()]
+        self.actor.options.return_value.remote.side_effect = workers
+        self.ray.get.side_effect = [
+            [(NODE, 0, 10), (NODE, 1, 11)], (NODE, 12345), [3, 3], [("actor",), ("actor", "critic")],
+        ]
+        with self.assertRaisesRegex(RuntimeError, "Inconsistent training roles"):
+            ActorManager(self.config, placement)
+        for worker in workers:
+            self.ray.kill.assert_any_call(worker)
+
+    def test_worker_rank_environment(self) -> None:
+        runtime = Mock()
+        worker = ActorWorker(3, 4)
+        with patch.dict(sys.modules, {"hyper_rl.ray.actor.distributed": runtime}), patch.dict(os.environ):
+            worker.init_distributed(self.config, NODE, 12345)
+            self.assertEqual(os.environ["RANK"], "3")
+            self.assertEqual(os.environ["LOCAL_RANK"], "0")
+            self.assertEqual(os.environ["WORLD_SIZE"], "4")
+            self.assertEqual(os.environ["MASTER_ADDR"], NODE)
+            self.assertEqual(os.environ["MASTER_PORT"], "12345")
+            worker.shutdown()
+            runtime.DistributedRuntime.return_value.shutdown.assert_called_once_with()
 
     def test_pending_group_is_removed_on_timeout(self) -> None:
         self.ray.get.side_effect = TimeoutError
@@ -125,17 +187,18 @@ class TestPlacement(unittest.TestCase):
         placement = assign_roles(RayResources(2, 1, False), self.group, [(NODE, 10), (NODE, 3), (NODE, 6)])
         self.assertEqual(placement.actor.rank_to_bundle_id, (1, 2))
         self.assertEqual(placement.rollout.rank_to_bundle_id, (0,))
-        self.ray.get.side_effect = [["url"], [True], [(NODE, 3, 12), (NODE, 6, 13)]]
+        self.ray.get.side_effect = [["url"], [True], [(NODE, 3, 12), (NODE, 6, 13)], (NODE, 12345), [3, 3], [("actor",)] * 2]
         RolloutManager(self.config, placement.rollout).start()
-        ActorManager(placement.actor).start()
+        ActorManager(self.config, placement.actor)
         self.assertEqual(self.engine.options.call_args.kwargs["resources"], {"NPU": 1})
         self.assertEqual(self.actor.options.return_value.remote.call_args_list, [call(0, 2), call(1, 2)])
 
     def test_worker_mismatch_releases_entire_group(self) -> None:
+        self.config["train"]["accelerator"]["dp_shard"] = 1
         self.ray.get.side_effect = [None, [(NODE, 2)], ["url"], [True], [(NODE, 3, 12)]]
         with self.assertRaisesRegex(RuntimeError, "expected NPU"), create_placement(RayResources(1, 1, True)) as pg:
             RolloutManager(self.config, pg.rollout).start()
-            ActorManager(pg.actor).start()
+            ActorManager(self.config, pg.actor)
         self.ray.util.remove_placement_group.assert_called_once_with(self.group)
 
     def test_probe_timeout_releases_actors(self) -> None:
