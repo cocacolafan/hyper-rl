@@ -20,6 +20,7 @@ from typing import Any, Mapping
 import ray
 
 from hyper_rl.config.schema import _trainer_world_size, required_mapping
+from hyper_rl.ray.actor.trainer import build_trainer
 from hyper_rl.ray.actor.worker import ActorWorker
 from hyper_rl.ray.placement_group import RolePlacement
 
@@ -49,7 +50,8 @@ class ActorManager:
                 self.workers.append(worker)
             self._verify_placement()
             self._init_distributed()
-            self._init_models()
+            roles = self._init_models()
+            self.trainer = build_trainer(config, roles)
         except BaseException:
             self._kill_workers()
             raise
@@ -85,12 +87,13 @@ class ActorManager:
             raise RuntimeError(f"Unexpected training all-reduce results: {sums}")
         logging.info("Training world ready with %d ranks", world_size)
 
-    def _init_models(self) -> None:
+    def _init_models(self) -> tuple[str, ...]:
         """Wait for all rank-local model managers before admitting training work."""
         roles = ray.get([worker.init_models.remote() for worker in self.workers], timeout=1800)
         if not roles[0] or any(names != roles[0] for names in roles):
             raise RuntimeError(f"Inconsistent training roles across ranks: {roles}")
         logging.info("Training roles initialized and offloaded: %s", roles[0])
+        return roles[0]
 
     def shutdown(self) -> None:
         """Close all ranks together, including after a failed shutdown."""

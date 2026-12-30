@@ -41,6 +41,7 @@ class TestPlacement(unittest.TestCase):
     def setUp(self) -> None:
         self.config = {
             "train": {"accelerator": {"dp_shard": 2}},
+            "algorithm": {"name": "ppo"},
             "model": {"weights_path": "/model"},
             "rollout": {"engine": "sglang", "num_replicas": 1, "npus_per_replica": 1,
                         "sglang": {"tp_size": 1, "dp_size": 1}},
@@ -71,7 +72,7 @@ class TestPlacement(unittest.TestCase):
     def test_shared_bundles_have_independent_workers(self) -> None:
         self.config["rollout"]["num_replicas"] = 2
         self.ray.get.side_effect = [None, [(NODE, 10), (NODE, 2)], ["a", "b"], [True, True],
-                                    [(NODE, 2, 13), (NODE, 10, 14)], (NODE, 12345), [3, 3], [("actor",)] * 2, [None, None]]
+                                    [(NODE, 2, 13), (NODE, 10, 14)], (NODE, 12345), [3, 3], [("actor", "critic")] * 2, [None, None]]
         self.engine.options.return_value.remote.side_effect = [Mock(), Mock()]
         with create_placement(RayResources(2, 2, True)) as placement:
             self.assertEqual(placement.actor.rank_to_bundle_id, (1, 0))
@@ -108,9 +109,10 @@ class TestPlacement(unittest.TestCase):
         placement = placement_group.RolePlacement(self.group, (1, 0), (NODE, other), (2, 2), 1)
         workers = [Mock(), Mock()]
         self.actor.options.return_value.remote.side_effect = workers
-        self.ray.get.side_effect = [[(NODE, 2, 10), (other, 2, 11)], (NODE, 12345), [3, 3], [("actor",)] * 2, [None, None]]
+        self.ray.get.side_effect = [[(NODE, 2, 10), (other, 2, 11)], (NODE, 12345), [3, 3], [("actor", "critic")] * 2, [None, None]]
         group = ActorManager(self.config, placement)
         self.assertTrue(group.ready())
+        self.assertEqual(group.trainer.roles, ("actor", "critic"))
         workers[1].master_address.remote.assert_not_called()
         for worker in workers:
             worker.init_distributed.remote.assert_called_once_with(self.config, NODE, 12345)
@@ -187,7 +189,7 @@ class TestPlacement(unittest.TestCase):
         placement = assign_roles(RayResources(2, 1, False), self.group, [(NODE, 10), (NODE, 3), (NODE, 6)])
         self.assertEqual(placement.actor.rank_to_bundle_id, (1, 2))
         self.assertEqual(placement.rollout.rank_to_bundle_id, (0,))
-        self.ray.get.side_effect = [["url"], [True], [(NODE, 3, 12), (NODE, 6, 13)], (NODE, 12345), [3, 3], [("actor",)] * 2]
+        self.ray.get.side_effect = [["url"], [True], [(NODE, 3, 12), (NODE, 6, 13)], (NODE, 12345), [3, 3], [("actor", "critic")] * 2]
         RolloutManager(self.config, placement.rollout).start()
         ActorManager(self.config, placement.actor)
         self.assertEqual(self.engine.options.call_args.kwargs["resources"], {"NPU": 1})
