@@ -15,20 +15,27 @@
 """Torchrun entry point; configuration selects the concrete RL mode."""
 import argparse
 import logging
+from typing import Any
 
 from hyper_rl.config.loader import load_config
 
 
-def main() -> None:
-    """Load one RL configuration and run its declared training mode."""
-    parser = argparse.ArgumentParser(description="Hyper-Parallel RL trainer")
+def parse_config(description: str) -> dict[str, Any]:
+    """Read the recipe and strict dotted overrides shared by both launchers."""
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("config", help="Path to the RL YAML configuration")
     args, overrides = parser.parse_known_args()
+    return load_config(args.config, overrides)
+
+
+def main() -> None:
+    """Load one RL configuration and run its declared training mode."""
+    config = parse_config("Hyper-Parallel RL trainer")
     # Keep configuration loading and --help independent of training dependencies.
     from hyper_rl.trainer.build import build_trainer
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(name)s | %(message)s")
-    trainer = build_trainer(load_config(args.config, overrides))
+    trainer = build_trainer(config)
     trainer.train()
 
 

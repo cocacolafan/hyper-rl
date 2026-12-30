@@ -15,8 +15,10 @@
 """RL configuration schema."""
 import math
 from dataclasses import dataclass, field as dataclass_field, fields
-from typing import Any, Mapping, Optional
-from hyper_rl.workers.engine.model import ModelRegistration, resolve_model
+from typing import TYPE_CHECKING, Any, Mapping, Optional
+
+if TYPE_CHECKING:
+    from hyper_rl.workers.engine.model import ModelRegistration
 
 
 
@@ -28,6 +30,7 @@ _HCCL_MAX_PORT = 65520
 
 _EXPECTED_TOP_LEVEL = frozenset(
     (
+        "ray",
         "model",
         "data",
         "rollout",
@@ -130,8 +133,11 @@ def router_replay_mode(config: Mapping[str, Any]) -> str:
     return mode
 
 
-def build_model_registration(config: Mapping[str, Any]) -> ModelRegistration:
+def build_model_registration(config: Mapping[str, Any]) -> "ModelRegistration":
     """Resolve the configured model shared by training and rollout."""
+    # Resource planning must not initialize the training backend.
+    from hyper_rl.workers.engine.model import resolve_model
+
     return resolve_model(required_mapping(config, "model"))
 
 
