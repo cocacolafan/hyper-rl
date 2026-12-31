@@ -2,14 +2,6 @@
 
 **当前进度。** [Ray 主入口](../hyper_rl/ray/main.py)已接入资源分配、SGLang 服务启动、训练组初始化、集合通信检查及模型构建和卸载。尚未跑通真实 NPU 采样和训练。原 torchrun 入口保持不变，当前行为见[运行时架构](architecture.zh.md)。
 
-![训推总览](ray-runtime.png)
-
-![进程启动](ray-startup.png)
-
-![分片传输](ray-handoff.png)
-
-![策略版本控制](ray-policy.png)
-
 建议用一个独立的 CPU 主进程（Driver）运行全局训练循环。它每步只调一次采样组，拿到完整批次后再调一次训练组，最后协调权重发布。两个组在作业开始时启动并常驻。训练由 Ray 按 rank 启动进程，推理可以继续用 vLLM，各自决定内部进程数。
 
 最直接的验收标准是，**只启动采样组就能从模型生成一批轨迹，只启动训练组就能用保存的轨迹完成一次更新**。两者连起来时，只有 Driver 决定何时开始下一步。
@@ -119,27 +111,23 @@ Slime 的 [Megatron Actor](https://github.com/THUDM/slime/blob/main/slime/backen
 5. 用全组求和验证通信，检查各 rank 返回值、设备和 mesh。此阶段不加载模型。正常关闭时各 rank 释放通信组，超时或部分初始化失败时 Manager 终止整组，由 Driver 最后释放 PG。
 6. ActorManager 在构造时确认全组通信成功，再并发调用各 ActorWorker。每个 rank 的 ModelManager 按角色顺序构建模型和优化器并逐个卸载。全部 rank 返回一致的角色列表后才就绪。共卡部署须先落实显存交接，不能靠 Ray 的 0.5 NPU 配额保证两个模型同时驻留。
 
-### Rollout 到 Actor 的批次传递
-
-[Driver](../hyper_rl/ray/main.py) 先执行 `create_managers()`，再调用 `train()`。ActorManager 和 RolloutManager 各自从版本 0 开始。RolloutManager 在生成开始时记录本地版本。生成器只接收 prompts，评分完成后由 Manager 在构建 BatchShard 和 BatchRef 时写入批次号和记录的版本。后续由权重同步模块更新 Rollout 版本。当前接入单轮 SGLang 生成和 GSM8K 规则评分，数据集取样、共卡显存交接、训练计算和权重同步尚未接入。
-
-1. 两个 Manager 各自从 `train.accelerator` 读取逻辑 DP 大小（`dp_replicate × dp_shard`）。[生产端](../hyper_rl/ray/data/batch_builder.py) 按候选组首次出现的顺序交错分配，组内保序。每个分片经 `ray.put` 写入对象存储。同步路径要求各分片行数相同且非空，拒绝重复样本、缺失奖励和未对齐的生成概率。
-2. [BatchRef](../hyper_rl/ray/data/contracts.py) 包含批次号、策略版本、逻辑 DP 大小、总样本数和嵌套引用。ActorManager 只转交这个对象。每个 Worker 根据 `mesh.dp_rank` 读取对应的 `BatchShard`，在 `self.batch.samples` 保留变长样本。每条 `Sample` 包含完整 token、回答长度、回答逐 token 的 log-prob、截断标志、奖励和组内标识。回答正文仅用于评分，评分后清空。单轮训练可从回答长度推导 loss mask，张量化和 padding 留给训练阶段。
-3. 同步模式一次只保留一个在途批次。训练成功后依次调用 `ActorManager.finish_batch()` 和 `RolloutManager.training_completed()`，先等待所有 Worker 清理本地批次，再通知 RolloutManager 释放引用。共卡时只关闭推理服务，保留对象所有者。消费确认不代表权重已发布或游标已持久化。
-
 ### 训练接入后的同步主循环
 
-当前主循环的调用顺序如下，省略 Ray 调用和等待。恢复与游标提交仍需接入。
+以下为目标调用关系，方法名用于描述接口。第一轮先回放已评分的固定批次，单独验收训练，再接入真实生成与发布。
 
 ```python
-rollout, actor = create_managers(...)
-for batch_id in range(max_steps):
-    batch = rollout.generate(batch_id)
-    actor.train(batch)
-    rollout.training_completed(batch_id)
+version = restore_or_initialize()
+publish_and_wait(version)
+for plan in plans:
+    batch = rollout.generate(plan, version)
+    rollout.quiesce()
+    result = actor_manager.train_step(batch, version)
+    publish_and_wait(result.version)
+    commit_step(plan, result)
+    version = result.version
 ```
 
-- Driver 传递批次引用。Actor 要求版本落后量在 `[0, train.max_policy_lag_updates]` 内，默认上限为 0，训练成功后递增自身版本。RolloutManager 按配置的逻辑 DP 大小分片，同一逻辑 DP 分片的 TP/CP rank 使用相同样本，组内按原训练布局处理。大张量留在数据生产端和训练进程之间，Driver 只收摘要。
+- Driver 传递批次引用和版本。Manager 按 Worker 回报的训练 DP 坐标分片，同一逻辑 DP 分片的 TP/CP rank 使用相同样本，组内按原训练布局处理。大张量留在数据生产端和训练进程之间，Driver 只收摘要。
 - Worker 持有本地训练状态。一次组调用内先准备旧策略概率、参考概率和可选的价值目标，再更新 Actor 和可选的 Critic。Manager 等待所有 rank 成功，按原指标归约规则汇总。部分 rank 已更新时禁止直接重试该步。
 - 发布前暂停采样。共卡时按阶段卸载和恢复训练、推理状态。全部推理副本确认目标版本后才提交游标并开放下一轮采样。发布失败时禁止混用版本，按下文恢复协议处理。
 
@@ -212,7 +200,7 @@ while state.step < max_steps:
 
 1. Driver 复用[采样器](../hyper_rl/data/prompts.py)的 seed、epoch、截尾和分片规则，按逻辑 DP 生成计划。每个请求带运行 ID、步号、样本位置、组 ID 和候选序号。仅用 prompt 文本去重会误删重复样本。任务标签留在可信评分路径。
 2. 采样组复用 [RolloutManager](../hyper_rl/rollout/manager.py) 和[数据合同](../hyper_rl/data/contracts.py)。返回 `PromptRecord` 与采样阶段的 `ExperienceBatch`，保留实际 token、mask、采样概率、奖励、版本及适用的 episode、call、路由信息。按计划还原顺序，拒绝缺项、重复、错版本及基础设施失败。
-3. 初版用 Ray ObjectRef 传 CPU 批次分片，最多保留一个在途训练批次。Driver 传递嵌套引用，各 Worker 根据自身逻辑 DP rank 读取对应分片。每个接收端校验命令序号和分片身份。记录每步字节数、序列化时间与主进程峰值内存，长轨迹需要时改传共享内存引用，等所有读者确认后释放。
+3. 初版用 Ray ObjectRef 传 CPU 批次分片，最多保留一个在途训练批次。Driver 按逻辑 DP 将分片发给各自的输入负责人，组内再分发。每个接收端校验命令序号和分片身份。记录每步字节数、序列化时间与主进程峰值内存，长轨迹需要时改传共享内存引用，等所有读者确认后释放。
 4. 训练组复用 [TargetPreparer](../hyper_rl/workers/targets.py) 与现有算法，按 `old_log_prob_source` 区分采样概率和 Actor 重算值。缺失采样概率不能记为零偏差。保留原有组统计、DP 补齐零损失、优化器批次和行顺序恢复规则。Driver 不计算 advantage 或 loss。
 
 ### 发布完成才允许下一次采样
