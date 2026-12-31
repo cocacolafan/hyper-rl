@@ -75,6 +75,7 @@ algorithm:
   loss_aggregation: token-mean
 
 train:
+  max_policy_lag_updates: 0  # Maximum number of actor updates a rollout may trail.
   plan_overrides:
   - match:
     - '*.input_layernorm'

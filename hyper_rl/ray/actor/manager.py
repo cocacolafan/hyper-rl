@@ -19,9 +19,10 @@ from typing import Any, Mapping
 
 import ray
 
-from hyper_rl.config.schema import _trainer_world_size, required_mapping
+from hyper_rl.config.schema import _trainer_data_parallel_size, _trainer_world_size, required_mapping
 from hyper_rl.ray.actor.trainer import build_trainer
 from hyper_rl.ray.actor.worker import ActorWorker
+from hyper_rl.ray.data import BatchRef
 from hyper_rl.ray.placement_group import RolePlacement
 
 
@@ -33,9 +34,17 @@ class ActorManager:
         self.config = config
         self.placement = placement
         self.workers: list[Any] = []
+        self.active_batch_id: int | None = None
+        self.last_batch_id = -1
+        self.policy_version = 0
         world_size = len(placement.rank_to_bundle_id)
         train = required_mapping(config, "train")
-        expected = _trainer_world_size(required_mapping(train, "accelerator"))
+        self.max_policy_lag_updates = train.get("max_policy_lag_updates", 0)
+        if type(self.max_policy_lag_updates) is not int or self.max_policy_lag_updates < 0:
+            raise ValueError("train.max_policy_lag_updates must be a non-negative integer")
+        accelerator = required_mapping(train, "accelerator")
+        self.dp_size = _trainer_data_parallel_size(accelerator)
+        expected = _trainer_world_size(accelerator)
         if expected != world_size:
             raise ValueError(f"Training topology requires {expected} ranks, got {world_size} Actor workers")
 
@@ -94,6 +103,52 @@ class ActorManager:
             raise RuntimeError(f"Inconsistent training roles across ranks: {roles}")
         logging.info("Training roles initialized and offloaded: %s", roles[0])
         return roles[0]
+
+    def prepare_batch(self, ref: BatchRef) -> None:
+        """Forward nested references without fetching the training tensors here."""
+        if self.active_batch_id is not None:
+            raise RuntimeError("A training batch is already active")
+        if ref.batch_id <= self.last_batch_id:
+            raise ValueError("Stale batch id")
+        lag = self.policy_version - ref.policy_version
+        if lag < 0 or lag > self.max_policy_lag_updates:
+            raise ValueError(f"Policy lag {lag} outside [0, {self.max_policy_lag_updates}]")
+        if ref.dp_size != self.dp_size:
+            raise ValueError("Batch DP size differs from the training mesh")
+        try:
+            ranks = ray.get([worker.prepare_batch.remote(ref) for worker in self.workers], timeout=180)
+            peers = len(self.workers) // ref.dp_size
+            if sorted(ranks) != [rank for rank in range(ref.dp_size) for _ in range(peers)]:
+                raise RuntimeError(f"Unexpected DP rank assignments: {ranks}")
+        except BaseException:
+            self._kill_workers()
+            raise
+        self.active_batch_id = ref.batch_id
+
+    def train(self, ref: BatchRef) -> None:
+        """Advance the policy only after all ranks complete the update."""
+        self.prepare_batch(ref)
+        self.train_step(ref.batch_id)
+        self.policy_version += 1
+        self.finish_batch(ref.batch_id)
+
+    def train_step(self, batch_id: int) -> None:
+        """Run the selected trainer on the prepared worker shards."""
+        if self.active_batch_id != batch_id:
+            raise ValueError(f"No active training batch {batch_id}")
+        raise NotImplementedError("Ray trainer execution is not connected to worker batches yet")
+
+    def finish_batch(self, batch_id: int) -> None:
+        """Confirm consumption only after every worker releases its local batch."""
+        if self.active_batch_id != batch_id:
+            raise ValueError(f"No active training batch {batch_id}")
+        try:
+            ray.get([worker.finish_batch.remote(batch_id) for worker in self.workers], timeout=60)
+        except BaseException:
+            self._kill_workers()
+            raise
+        self.active_batch_id = None
+        self.last_batch_id = batch_id
 
     def shutdown(self) -> None:
         """Close all ranks together, including after a failed shutdown."""

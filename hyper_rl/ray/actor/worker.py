@@ -21,6 +21,7 @@ from typing import Any, Mapping
 import ray
 
 from hyper_rl.ray.actor.model_manager import ModelManager
+from hyper_rl.ray.data import BatchRef, BatchShard
 from hyper_rl.ray.placement_group import InfoActor
 
 
@@ -32,6 +33,7 @@ class ActorWorker:
         self.rank = rank
         self.world_size = world_size
         self.runtime = None
+        self.batch: BatchShard | None = None
         self.model_manager: ModelManager | None = None
 
     def identity(self) -> tuple[str, int, int]:
@@ -74,9 +76,31 @@ class ActorWorker:
             raise RuntimeError("Initialize the training world before loading models")
         return self.model_manager.init_models()
 
+    def prepare_batch(self, ref: BatchRef) -> int:
+        """Fetch one DP shard and retain the resulting BatchShard on this worker."""
+        if self.batch is not None:
+            raise RuntimeError("Previous training batch is still active")
+        if ref.dp_size != self.runtime.mesh.dp_size:
+            raise ValueError("Batch DP size differs from the training mesh")
+        rank = self.runtime.mesh.dp_rank
+        shard = ray.get(ref.shard_for_rank(rank), timeout=120)
+        if shard.batch_id != ref.batch_id or shard.dp_rank != rank:
+            raise ValueError("Unexpected batch or DP shard")
+        if shard.policy_version != ref.policy_version or len(shard.samples) != ref.num_samples // ref.dp_size:
+            raise ValueError("Inconsistent shard size or policy version")
+        self.batch = shard
+        return rank
+
+    def finish_batch(self, batch_id: int) -> None:
+        """Release local tensors after the last consumer finishes."""
+        if self.batch is None or self.batch.batch_id != batch_id:
+            raise ValueError(f"No active training batch {batch_id}")
+        self.batch = None
+
     def shutdown(self) -> None:
         """Release the process group before the worker exits."""
 
+        self.batch = None
         try:
             if self.model_manager is not None:
                 self.model_manager.shutdown()

@@ -19,9 +19,13 @@ from typing import Any, Mapping
 
 import ray
 
-from hyper_rl.config.schema import optional_mapping
+from hyper_rl.config.schema import _trainer_data_parallel_size, optional_mapping, required_mapping
+from hyper_rl.ray.data import BatchRef, Prompt
+from hyper_rl.ray.data.batch_builder import publish_batch
 from hyper_rl.ray.placement_group import RolePlacement
 from hyper_rl.ray.rollout.engine import server_options
+from hyper_rl.ray.rollout.generation import SGLangGenerator
+from hyper_rl.ray.rollout.reward import RLVRReward
 from hyper_rl.ray.rollout.replica import SGLangReplica, build_replicas
 from hyper_rl.ray.rollout.router import SGLangRouter
 
@@ -36,6 +40,12 @@ class RolloutManager:
         self.router: SGLangRouter | None = None
         self.replicas: list[SGLangReplica] = []
         self.closed = False
+        self.policy_version = 0
+        self.generator = SGLangGenerator(config)
+        self.reward = RLVRReward()
+        train = required_mapping(config, "train")
+        self.train_dp_size = _trainer_data_parallel_size(required_mapping(train, "accelerator"))
+        self.pending_batch: BatchRef | None = None
 
     def start(self) -> str:
         """Return the single server URL or the shared router endpoint."""
@@ -63,10 +73,10 @@ class RolloutManager:
             if len(set(urls)) != len(self.replicas) or len(urls) != len(self.replicas):
                 raise RuntimeError(f"Expected one distinct leader URL per replica, got {urls}")
             self._wait_for_engines()
-            if self.router is None:
-                return urls[0]
-            self.router.register(urls)
-            return self.router.url
+            if self.router is not None:
+                self.router.register(urls)
+            self.generator.endpoint = self.router.url if self.router is not None else urls[0]
+            return self.generator.endpoint
         except BaseException:
             self.shutdown()
             raise
@@ -86,9 +96,37 @@ class RolloutManager:
             raise RuntimeError("Rollout replicas are not running")
         return self.replicas
 
+    def generate(self, batch_id: int) -> BatchRef:
+        """Tag generation with the policy actually loaded by the inference replicas."""
+        if self.closed or self.pending_batch is not None:
+            raise RuntimeError("Rollout manager closed or previous batch still pending")
+
+        prompts = self._get_prompts(batch_id)
+        policy_version = self.policy_version
+        samples = self.generator.generate(prompts)
+        scored = self.reward.score(prompts, samples)
+        self.pending_batch = publish_batch(scored, batch_id, policy_version, self.train_dp_size)
+        return self.pending_batch
+
+    def _get_prompts(self, batch_id: int) -> tuple[Prompt, ...]:
+        """Return tokenized records with unpadded input_ids and canonical ground truths."""
+        raise NotImplementedError("Ray dataset sampling is not connected yet")
+
+    def training_completed(self, batch_id: int) -> None:
+        """Release producer references only after the matching batch is consumed."""
+        if self.pending_batch is None or self.pending_batch.batch_id != batch_id:
+            raise ValueError(f"No pending rollout batch {batch_id}")
+        self.pending_batch = None
+
     def shutdown(self) -> None:
-        """Release the owned replicas before the driver removes the placement group."""
+        """Release all services and any unconsumed batch on job teardown."""
         self.closed = True
+        self.pending_batch = None
+        self.stop_engines()
+
+    def stop_engines(self) -> None:
+        """Free colocated devices while keeping the object owner alive."""
+        self.generator.endpoint = None
         try:
             if self.replicas:
                 ray.get([ref for replica in self.replicas for ref in replica.shutdown()], timeout=15)
